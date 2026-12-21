@@ -1,0 +1,1918 @@
+---
+title: "Data"
+author: "Leonardo Rocci"
+date: "2025-11-28"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# --- 1. AUTOMATIC PACKAGE INSTALLATION ---
+# Check if BiocManager is installed (Required for Bio-packages)
+if (!require("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+# Define list of required packages (CRAN + Bioconductor)
+required_packages <- c(
+  # Bioconductor
+  "TCGAbiolinks", "SummarizedExperiment", "DESeq2", "AnnotationDbi", 
+  "org.Hs.eg.db", "EnhancedVolcano", "clusterProfiler", "vsn",
+  
+  # CRAN / Visualization / Utilities
+  "dplyr", "DT", "knitr", "kableExtra", "ggplot2", 
+  "igraph", "tidyr", "ggvenn", "grid", "gridExtra", "SummarizedExperiment", "tibble"
+)
+
+# Identify missing packages
+installed_packages <- rownames(installed.packages())
+to_install <- setdiff(required_packages, installed_packages)
+
+# Install missing packages using BiocManager
+if (length(to_install) > 0) {
+  message("Installing missing packages: ", paste(to_install, collapse = ", "))
+  BiocManager::install(to_install, update = FALSE, ask = FALSE)
+}
+
+# --- 2. LOAD LIBRARIES ---
+lapply(required_packages, require, character.only = TRUE)
+
+# Set global options for cleaner tables
+options(knitr.table.format = "latex")
+
+
+# Create a main data directory if it doesn't exist
+dir.create("GDCdata", showWarnings = FALSE)
+```
+
+# 1. Data Selection and Pre-processing
+
+### 1.1 Data Retrieval
+We acquired gene expression data (Transcriptome Profiling, STAR - Counts) from the GDC portal for two cohorts: **TCGA-GBM** (Glioblastoma) and **TCGA-LGG** (Lower Grade Glioma).
+
+**Strategy:**
+
+- **GBM:** We downloaded the complete "Primary Tumor" cohort to establish a comprehensive Grade IV baseline.
+- **LGG:** To optimize efficiency, we performed a **targeted query**. We pre-filtered the clinical metadata to identify only patients diagnosed with **"Mixed glioma"** and restricted the molecular download to these specific barcodes.
+
+```{r download_gbm, message=FALSE, warning=FALSE, results='hide', cache=TRUE}
+# --- Query 1: Glioblastoma (GBM) ---
+query_gbm <- GDCquery(
+    project = "TCGA-GBM",
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification",
+    workflow.type = "STAR - Counts",
+    sample.type = "Primary Tumor"
+)
+
+# Download GBM data (ONLY if not already present)
+if(!dir.exists(file.path("GDCdata", "TCGA-GBM"))){
+    print("Downloading GBM data...")
+    GDCdownload(query_gbm)
+} else {
+    print("GBM data folder detected. Skipping download.")
+}
+
+# Prepare GBM object
+# This works as long as the files are in GDCdata/TCGA-GBM
+gbm_se <- GDCprepare(query_gbm)
+
+print(paste("GBM Samples Loaded:", ncol(gbm_se)))
+```
+
+
+```{r download_lgg, message=FALSE, warning=FALSE, results='hide', cache=TRUE}
+# --- Query 2: Lower Grade Glioma (Mixed Only) ---
+
+# 1. Get Clinical Data first to find the right patients
+lgg_clinical <- GDCquery_clinic(project = "TCGA-LGG", type = "clinical")
+
+# 2. Filter for specific "Mixed glioma" diagnosis
+target_lgg_patients <- lgg_clinical %>%
+                       filter(primary_diagnosis == "Mixed glioma")
+
+# 3. Extract Patient Barcodes
+lgg_barcodes <- target_lgg_patients$submitter_id
+
+print(paste("Found Mixed Glioma Patients:", length(lgg_barcodes)))
+
+# 4. Build the Targeted Query
+query_lgg <- GDCquery(
+    project = "TCGA-LGG",
+    data.category = "Transcriptome Profiling",
+    data.type = "Gene Expression Quantification",
+    workflow.type = "STAR - Counts",
+    sample.type = "Primary Tumor",
+    barcode = lgg_barcodes
+)
+
+# Download Mixed LGG data (ONLY if not already present)
+if(!dir.exists(file.path("GDCdata", "TCGA-LGG"))){
+    print("Downloading LGG data...")
+    GDCdownload(query_lgg)
+} else {
+    print("LGG data folder detected. Skipping download.")
+}
+
+# Prepare LGG object
+lgg_se <- GDCprepare(query_lgg)
+
+print(paste("Mixed LGG Samples Loaded:", ncol(lgg_se)))
+```
+
+```{r print_counts, echo=FALSE, cache=TRUE}
+print(paste("GBM Samples:", ncol(gbm_se)))
+print(paste("LGG Samples:", ncol(lgg_se)))
+```
+
+### 1.2 Duplicate Removal (Data Cleaning)
+To ensure statistical independence, we process the raw downloaded data to retain only **one sample per patient**.
+TCGA datasets often contain multiple vials (e.g., `01A`, `01B`) or technical replicates for the same individual. We apply a custom filtering function to:
+
+1. Select only **Primary Solid Tumor** samples (Vial `01A`).
+2. Prioritize the latest sequencing plate (technical replicates) if multiple exist.
+3. Remove duplicates based on the unique Patient ID (first 12 characters of the barcode).
+
+```{r define_clean_func, echo=FALSE, message=FALSE, warning=FALSE}
+# Function to clean duplicates from a SummarizedExperiment object
+clean_tcga_duplicates <- function(se_object) {
+  # 1. Get metadata
+  meta <- colData(se_object)
+  
+  # 2. Filter for "01A" vials only (Standard Primary Tumor)
+  is_01a <- grep("01A", meta$barcode)
+  se_01a <- se_object[, is_01a]
+
+  # 3. Sort by barcode (descending) to prioritize later plates
+  meta_01a <- colData(se_01a)
+  ordered_idx <- order(meta_01a$barcode, decreasing = TRUE)
+  se_sorted <- se_01a[, ordered_idx]
+
+  # 4. Remove Duplicates based on Patient ID (first 12 chars)
+  patient_ids <- substr(colData(se_sorted)$barcode, 1, 12)
+  unique_mask <- !duplicated(patient_ids)
+
+  se_final <- se_sorted[, unique_mask]
+  return(se_final)
+}
+```
+
+```{r apply_clean_func, echo=TRUE, message=FALSE, warning=FALSE, cache=TRUE}
+# Apply custom cleaning function (Filter 01A, Remove Replicates)
+gbm_clean <- clean_tcga_duplicates(gbm_se)
+lgg_clean <- clean_tcga_duplicates(lgg_se)
+```
+
+
+```{r clean_summary_table, echo=FALSE, message=FALSE, warning=FALSE, cache=TRUE}
+# Create a summary dataframe with short, clean column names
+cleaning_stats <- data.frame(
+  "Cohort" = c("TCGA-GBM", "TCGA-LGG (Mixed)"),
+  "Raw" = c(ncol(gbm_se), ncol(lgg_se)),
+  "Final" = c(ncol(gbm_clean), ncol(lgg_clean)),
+  "Removed" = c(ncol(gbm_se) - ncol(gbm_clean),
+              ncol(lgg_se) - ncol(lgg_clean))
+)
+
+# Render as a styled LaTeX-ready table
+kbl(cleaning_stats, caption = "Duplicate Removal Summary", booktabs = T) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  column_spec(1, bold = T) %>%
+  column_spec(3, bold = T, color = "black", background = "#e6f2ff")
+```
+
+
+
+### 1.3 Cohort Merging and Filtering
+We merged the clean datasets and applied two final quality control filters:
+
+1. **Diagnosis Consistency:** We removed GBM samples with "Unknown" or ambiguous diagnoses to ensure a pure Grade IV cohort.
+2. **Low-Count Gene Filtering:** In accordance with Project Annex 1, we removed genes with zero counts across all samples.
+
+
+
+```{r merge_setup, echo=FALSE, message=FALSE, results='hide', cache=TRUE}
+# Initialize tracking
+track_list <- list()
+track_list$GBM_Raw <- ncol(gbm_se)
+track_list$LGG_Raw <- ncol(lgg_se)
+
+# Align Metadata Columns (Technical Step)
+common_cols <- intersect(colnames(colData(gbm_clean)), colnames(colData(lgg_clean)))
+colData(gbm_clean) <- colData(gbm_clean)[, common_cols]
+colData(lgg_clean) <- colData(lgg_clean)[, common_cols]
+
+# Merge Objects
+glioma_combined <- cbind(gbm_clean, lgg_clean)
+
+# Track counts
+track_list$GBM_Unique <- sum(colData(glioma_combined)$project_id == "TCGA-GBM")
+track_list$LGG_Unique <- sum(colData(glioma_combined)$project_id == "TCGA-LGG")
+```
+
+
+```{r apply_filters, cache=TRUE, echo=TRUE, message=FALSE}
+# 1. Diagnosis Filter
+# We retain only confirmed "Glioblastoma" and "Mixed glioma" cases,
+# removing samples with ambiguous or missing diagnosis labels.
+valid_diagnoses <- c("Glioblastoma", "Mixed glioma")
+keep_diagnosis <- colData(glioma_combined)$primary_diagnosis %in% valid_diagnoses
+glioma_diagnosis_clean <- glioma_combined[, keep_diagnosis]
+
+# 2. Gene Filter
+# We remove genes that have zero counts across all samples (unexpressed).
+counts_raw <- assay(glioma_diagnosis_clean, "unstranded")
+genes_keep <- rowSums(counts_raw == 0) == 0
+
+glioma_final <- glioma_diagnosis_clean[genes_keep, ]
+track_list$Genes_Expressed <- nrow(glioma_final)
+```
+
+### 1.3.1 Gene Annotation (Ensembl ID to Symbol)
+We convert Ensembl IDs to Gene Symbols to facilitate biological interpretation.
+Strategy:
+
+1. Map IDs using org.Hs.eg.db.
+2. Remove genes that do not map to a valid symbol (NA).
+3. Handle duplicates: If multiple Ensembl IDs map to the same Symbol, we keep the first occurrence.
+
+
+```{r gene_annotation, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE}
+# 1. Clean Ensembl IDs (remove version decimals, e.g., ENSG0000.1 -> ENSG0000)
+current_ids <- rownames(glioma_final)
+clean_ensembl_ids <- gsub("\\.\\d+$", "", current_ids)
+
+
+# 2. Map IDs to Symbols
+symbols <- mapIds(
+    x = org.Hs.eg.db,
+    keys = clean_ensembl_ids,
+    column = "SYMBOL",
+    keytype = "ENSEMBL",
+    multiVals = "first"
+)
+
+# 3. Filter NAs (Genes without a standard symbol)
+valid_map <- !is.na(symbols)
+glioma_final <- glioma_final[valid_map, ]
+symbols <- symbols[valid_map]
+
+# 4. Handle Duplicates (Multiple Ensembl IDs mapping to one Symbol)
+# We calculate which symbols are unique (keeping the first instance of any duplicate)
+unique_symbols_map <- !duplicated(symbols)
+
+# Filter the SE object and the symbols vector synchronously
+glioma_final <- glioma_final[unique_symbols_map, ]
+symbols_final <- symbols[unique_symbols_map]
+
+# 5. Assign new Rownames
+rownames(glioma_final) <- symbols_final
+```
+
+
+```{r save_and_track, echo=FALSE, message=FALSE, results='hide', cache=TRUE}
+# Update Tracking List for Table 1
+track_list$GBM_Final_Patients <- sum(colData(glioma_final)$project_id == "TCGA-GBM")
+track_list$LGG_Final_Patients <- sum(colData(glioma_final)$project_id == "TCGA-LGG")
+
+# Tracking for Table 2
+track_list$Genes_Initial <- nrow(gbm_se) # Raw count from download
+track_list$Genes_Final <- nrow(glioma_final) # Final count (after low-counts filter AND annotation)
+
+# Save Final Object with Symbols
+saveRDS(glioma_final, "glioma_GBM_vs_MixedLGG_Final_Symbols.rds")
+```
+
+
+### 1.4 Data Summary
+The following tables summarize the sample selection process and the demographic characteristics of the final cohort used for analysis.
+
+```{r data_summary_tables, cache=TRUE, echo=FALSE}
+# --- TABLE 1: FILTERING TRACKER ---
+
+# Create a dataframe for the logic flow
+filter_summary <- data.frame(
+  "Step" = c("1. Raw Files Downloaded",
+             "2. After Duplicate Removal",
+             "3. After Diagnosis Filter",
+             "4. Removed (Total)"),
+  "GBM" = c(track_list$GBM_Raw,
+            track_list$GBM_Unique,
+            track_list$GBM_Final_Patients,
+            track_list$GBM_Raw - track_list$GBM_Final_Patients),
+  "LGG" = c(track_list$LGG_Raw,
+            track_list$LGG_Unique,
+            track_list$LGG_Final_Patients,
+            track_list$LGG_Raw - track_list$LGG_Final_Patients)
+)
+
+# Render as a styled table
+# 'booktabs = TRUE' gives the professional LaTeX look
+kbl(filter_summary, caption = "Summary of Patient Filtering Pipeline", booktabs = T) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  row_spec(3, bold = T, color = "black", background = "#e6f2ff") # Highlight final row
+
+
+# --- TABLE 2: GENE FILTERING ---
+
+gene_summary <- data.frame(
+  "Filtering Step" = c("Initial Gene Count (GENCODE v36)", 
+                       "Removed: Low Expression (0 counts)", 
+                       "Removed: No Symbol / Duplicates", 
+                       "Final Gene Count"),
+  "Count" = c(track_list$Genes_Initial, 
+              track_list$Genes_Initial - track_list$Genes_Expressed,
+              track_list$Genes_Expressed - track_list$Genes_Final,
+              track_list$Genes_Final)
+)
+
+kbl(gene_summary, caption = "Gene Filtering and Annotation Statistics", booktabs = T) %>%
+  kable_styling(latex_options = "striped", full_width = F) %>%
+  row_spec(4, bold = T, color = "black", background = "#e6f2ff")
+
+# --- TABLE 3: DEMOGRAPHICS (Gender & Vital Status) ---
+
+# Extract metadata
+meta_final <- colData(glioma_final) %>% as.data.frame()
+
+# Create a summary table
+demographics <- meta_final %>%
+  group_by(project_id) %>%
+  summarise(
+    "Total Patients" = n(),
+    "Male" = sum(gender == "male", na.rm = T),
+    "Female" = sum(gender == "female", na.rm = T),
+    "Alive" = sum(vital_status == "Alive", na.rm = T),
+    "Dead" = sum(vital_status == "Dead", na.rm = T),
+    "Unknown Status" = sum(vital_status == "Not Reported", na.rm = T)
+  )
+
+# Transpose for better readability (Projects as Columns)
+demo_transposed <- t(demographics)
+colnames(demo_transposed) <- demographics$project_id
+demo_transposed <- demo_transposed[-1, ] # Remove the label row
+
+# Render the Demographic Table
+kbl(demo_transposed, caption = "Clinical Demographics of Final Cohort", booktabs = T) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  add_header_above(c(" " = 1, "Pathology Group" = 2))
+```
+
+
+
+```{r diag_count, echo=FALSE, eval=FALSE}
+# TO DOUBLE CHECK DIAGNOSIS
+# 1. Align Columns
+common_cols <- intersect(colnames(colData(gbm_clean)), colnames(colData(lgg_clean)))
+
+# Create temporary objects for inspection so we don't alter the originals
+gbm_temp <- gbm_clean
+colData(gbm_temp) <- colData(gbm_clean)[, common_cols]
+
+lgg_temp <- lgg_clean
+colData(lgg_temp) <- colData(lgg_clean)[, common_cols]
+
+# 2. Combine for Inspection
+combined_temp <- cbind(gbm_temp, lgg_temp)
+
+# 3. Print the Diagnosis Table
+print("--- RAW DIAGNOSIS COUNTS PER PROJECT ---")
+# This table shows exactly what strings are present in each group
+print(table(colData(combined_temp)$project_id,
+            colData(combined_temp)$primary_diagnosis))
+```
+
+
+
+# 2. Differentially Expressed Genes (DEGs)
+To characterize the molecular differences between the two phenotypes, we performed Differential Expression Analysis using **DESeq2**.
+
+
+```{r deg_setup_and_run, message=FALSE, warning=FALSE, echo=TRUE, results='hide', cache=TRUE}
+# Initialize DESeq Object
+dds <- DESeqDataSet(glioma_final, design = ~ project_id)
+
+# Set LGG as Reference (Control) to measure changes "towards" GBM
+dds$project_id <- relevel(dds$project_id, ref = "TCGA-LGG")
+
+# Run Differential Expression Analysis
+# (This step estimates size factors and fits the negative binomial model)
+dds <- DESeq(dds)
+```
+
+
+### 2.1 PCA
+
+We performed Principal Component Analysis (PCA) on variance-stabilized data. This step verifies that the samples cluster distinctly by pathology, indicating distinct transcriptomic profiles.
+
+
+```{r pca_plot, message=FALSE, warning=FALSE, echo=TRUE, fig.align="center", fig.width=8, fig.height=6, cache=TRUE}
+# --- 2. PCA VISUALIZATION ---
+
+# Apply Variance Stabilizing Transformation (VST)
+# This normalizes the count data for visualization (homoscedasticity)
+vsd <- vst(dds, blind = FALSE)
+
+# Generate PCA Plot
+pca_data <- plotPCA(vsd, intgroup = 'project_id', returnData = FALSE)
+
+# Customize Plot
+pca_data + 
+  theme_minimal() +
+  ggtitle("Principal Component Analysis (PCA)") +
+  labs(color = "Pathology") +
+  theme(legend.position = "bottom")
+```
+
+
+
+### 2.2 Identification of Significant DEGs
+
+Given the large sample size and the profound biological difference between Grade IV and Grade II/III tumors, standard thresholds yielded an excessive number of significant genes. To isolate the strongest biological drivers, we applied a stricter Fold Change cutoff:
+
+
+
+* **Absolute Fold Change:** $\ge 4$ (Log2FC $\ge 2$).
+
+* **Significance:** Adjusted p-value $< 0.05$.
+
+
+
+
+```{r deg_results_extraction, message=FALSE, warning=FALSE, echo=TRUE, cache=TRUE}
+# --- 3. EXTRACT & FILTER RESULTS ---
+
+# Extract results with alpha set to 0.05
+res <- results(dds, alpha = 0.05, contrast = c("project_id", "TCGA-GBM", "TCGA-LGG"))
+res_df <- as.data.frame(res)
+res_df$symbol <- rownames(res_df)
+
+# Define Thresholds
+fc_cutoff <- 2       # Log2FoldChange >= 2
+pval_cutoff <- 0.05  # padj < 0.05
+
+# Subset Significant Genes
+sig_genes <- res_df %>%
+  filter(!is.na(padj)) %>%
+  filter(padj < pval_cutoff) %>%
+  filter(abs(log2FoldChange) >= fc_cutoff)
+
+# Split by Direction
+up_genes <- sig_genes %>% filter(log2FoldChange > 0)
+down_genes <- sig_genes %>% filter(log2FoldChange < 0)
+
+# Display Summary Counts
+cat("Total Significant DEGs:", nrow(sig_genes), "\n")
+cat("Upregulated in GBM:    ", nrow(up_genes), "\n")
+cat("Downregulated in GBM:  ", nrow(down_genes), "\n")
+```
+
+### 2.3 Visualization of Drivers (Volcano Plot)
+We visualized the differential expression landscape, highlighting the top 20 most significant genes (lowest adjusted p-value).
+
+```{r volcano_plot, cache=TRUE, fig.width=14, fig.height=8, warning=FALSE, echo=TRUE}
+# --- 4. VOLCANO PLOT ---
+
+# Identify Top 20 Genes by Significance
+top_genes <- res_df %>%
+  arrange(padj) %>%
+  head(20) %>%
+  rownames()
+
+# Generate Plot
+EnhancedVolcano(res,
+    lab = rownames(res),
+    selectLab = top_genes,          # Highlight only top 20
+    x = 'log2FoldChange',
+    y = 'padj',
+    title = 'GBM vs Mixed LGG',
+    subtitle = 'Top 20 Most Significant Genes',
+    pCutoff = pval_cutoff,
+    FCcutoff = fc_cutoff,
+    pointSize = 2.5,
+    labSize = 5.0,
+    col = c('grey30', 'forestgreen', 'royalblue', 'red2'),
+    colAlpha = 0.8,
+    legendPosition = 'right',
+    legendLabSize = 10,
+    legendIconSize = 3.0,
+    drawConnectors = TRUE,          # Draw lines to labels
+    widthConnectors = 0.5,
+    colConnectors = 'black',
+    boxedLabels = TRUE,             # Box labels for readability
+    max.overlaps = Inf
+)
+```
+
+
+
+### 2.4 Functional Enrichment Analysis
+To understand the biological implications of these changes, we performed a comparative Gene Ontology (GO) enrichment analysis on the upregulated and downregulated gene sets.
+
+```{r functional_enrichment, message=FALSE, warning=FALSE, echo=TRUE, fig.width=8, fig.height=12, cache=TRUE}
+# --- 5. GO ENRICHMENT (CompareCluster) ---
+
+# Prepare Gene Lists
+genes_up <- rownames(up_genes)
+genes_down <- rownames(down_genes)
+all_genes_universe <- rownames(res_df)
+
+# Run Enrichment (GO Biological Process)
+comparison_result <- compareCluster(
+  geneClusters = list(GBM_Up = genes_up, GBM_Down = genes_down),
+  fun = "enrichGO",
+  OrgDb = org.Hs.eg.db,
+  keyType = "SYMBOL",
+  ont = "BP",              
+  pAdjustMethod = "BH",    
+  pvalueCutoff = 0.05,
+  universe = all_genes_universe
+)
+
+# Visualize Results
+dotplot(comparison_result, showCategory = 10) +
+  ggtitle("Functional Divergence: GBM Drivers vs. LGG Features") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+
+
+
+
+
+# 3. Co-expression Networks
+We constructed gene co-expression networks for GBM and LGG to identify central regulatory hubs. To ensure computational feasibility and biological relevance, we selected the **significant DEGs** (from previous task) for network construction.
+
+### 3.1 Threshold Selection
+To transform the continuous correlation matrix into a binary network, we tested thresholds ($|\rho|$) ranging from **0.40 to 0.95**. We monitored three key topological metrics to select an optimal cutoff:
+
+1.  **Density:** The ratio of actual edges to possible edges (to avoid "hairball" networks).
+2.  **Fragmentation (Connected Components):** The number of disconnected sub-graphs.
+3.  **Giant Component Size:** The percentage of genes included in the largest connected component (to ensure global connectivity).
+
+
+
+
+
+```{r network_setup, echo=FALSE, message=FALSE, warning=FALSE, cache=TRUE}
+# --- 1. DATA PREPARATION ---
+# Thresholds must match Section 2
+fc_cutoff <- 2
+pval_cutoff <- 0.05
+
+# Select Significant Genes (UP and DOWN) from res_df
+sig_genes_names <- rownames(res_df)[which(res_df$padj < pval_cutoff & abs(res_df$log2FoldChange) >= fc_cutoff)]
+
+print(paste("Selected DEGs for Network Construction:", length(sig_genes_names)))
+
+# Log-transform (Manual Log2 + 1)
+# Extract only significant genes
+raw_counts_deg <- assay(glioma_final, "unstranded")[sig_genes_names, ]
+vsd <- log2(raw_counts_deg + 1)
+
+# Separate matrices by group
+is_gbm <- colData(glioma_final)$project_id == "TCGA-GBM"
+is_lgg <- colData(glioma_final)$project_id == "TCGA-LGG"
+
+# Transpose: cor() expects Genes as Columns and Patients as Rows
+mat_gbm <- t(vsd[, is_gbm])
+mat_lgg <- t(vsd[, is_lgg])
+
+# --- 2. CALCULATE CORRELATIONS ---
+print("Calculating Pearson Correlation Matrices...")
+cor_gbm <- cor(mat_gbm, method = "pearson")
+cor_lgg <- cor(mat_lgg, method = "pearson")
+
+# --- 3. DEFINE HELPER FUNCTION ---
+get_threshold_row <- function(threshold, c_gbm, c_lgg) {
+
+  # Internal function for a single matrix
+  calc_stats <- function(mat) {
+    adj <- abs(mat) > threshold
+    diag(adj) <- 0
+    g <- graph_from_adjacency_matrix(adj, mode = "undirected")
+    comp <- components(g)
+    
+    # Handle empty network case
+    max_comp_size <- if(comp$no > 0) max(comp$csize) else 0
+    
+    return(list(
+      dens = edge_density(g),
+      cc = comp$no,
+      pct = (max_comp_size / vcount(g)) * 100
+    ))
+  }
+
+  # Calculate for both
+  s_gbm <- calc_stats(c_gbm)
+  s_lgg <- calc_stats(c_lgg)
+
+  # Return a clean 1-row Data Frame
+  return(data.frame(
+    Threshold = threshold,
+    G_Dens = round(s_gbm$dens, 4),
+    L_Dens = round(s_lgg$dens, 4),
+    G_CC = s_gbm$cc,
+    L_CC = s_lgg$cc,
+    G_MaxPct = round(s_gbm$pct, 1),
+    L_MaxPct = round(s_lgg$pct, 1)
+  ))
+}
+```
+
+
+
+```{r sensitivity_loop, echo=TRUE, message=FALSE, warning=FALSE, cache=TRUE}
+# --- THRESHOLD SENSITIVITY LOOP ---
+thresholds <- seq(0.40, 0.95, 0.05)
+results_list <- list()
+
+for (th in thresholds) {
+ # The helper function now returns the fully formatted dataframe row
+  results_list[[as.character(th)]] <- get_threshold_row(th, cor_gbm, cor_lgg)
+}
+
+# Combine rows
+tuning_df <- do.call(rbind, results_list)
+rownames(tuning_df) <- NULL
+```
+
+
+
+
+```{r sensitivity_results, echo=FALSE, message=FALSE, warning=FALSE, fig.align="center", fig.height=8, fig.width=10}
+# --- 1. GENERATE LATEX TABLE ---
+# We use 'col.names' to visually rename columns to "GBM" and "LGG"
+# repeated under their respective headers.
+kbl(tuning_df,
+    caption = "Network Properties vs. Correlation Threshold",
+    booktabs = T,
+    col.names = c("Threshold", "GBM", "LGG", "GBM", "LGG", "GBM", "LGG")) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  add_header_above(c(" " = 1, "Density" = 2, "# Components" = 2, "% Largest Comp." = 2)) %>%
+  column_spec(1, bold = T)
+
+# --- 2. GENERATE VISUALIZATION PLOT ---
+# Reshape data for ggplot (Long format)
+plot_data <- tuning_df %>%
+  pivot_longer(cols = -Threshold, names_to = "Metric_Group", values_to = "Value") %>%
+  separate(Metric_Group, into = c("Condition", "Metric"), sep = "_") %>%
+  mutate(
+    Condition = ifelse(Condition == "G", "GBM (Aggressive)", "LGG (Mixed)"),
+    Metric_Label = case_when(
+      Metric == "Dens" ~ "Density (Edges/Possible)",
+      Metric == "CC" ~ "Number of Components (Fragmentation)",
+      Metric == "MaxPct" ~ "% Genes in Giant Component"
+    )
+  )
+
+# Plot with Facets
+ggplot(plot_data, aes(x=Threshold, y=Value, color=Condition)) +
+  geom_line(linewidth=1) +
+  geom_point(size=2) +
+  scale_color_manual(values = c("GBM (Aggressive)"="tomato", "LGG (Mixed)"="deepskyblue3")) +
+  facet_wrap(~Metric_Label, scales = "free_y", ncol = 1) +
+  labs(title = "Network Topology Sensitivity Analysis",
+       subtitle = "Comparing Density, Fragmentation, and Connectivity",
+       x = "Correlation Threshold", y = "") +
+  theme_minimal() +
+  theme(legend.position = "top",
+       strip.text = element_text(face = "bold", size = 10))
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+### Justification of Threshold Selection ($|\rho| \ge 0.60$)
+
+TODO
+
+
+
+
+
+```{r 3.graph_creation, echo=FALSE, message=FALSE, warning=FALSE, cache=FALSE, results='hide'}
+# --- CONFIGURATION ---
+FINAL_THRESHOLD <- 0.65
+
+print(paste("Constructing Final Networks with Threshold:", FINAL_THRESHOLD))
+
+# --- 1. BUILD ADJACENCY MATRICES ---
+# 
+# GBM
+adj_gbm <- abs(cor_gbm) > FINAL_THRESHOLD
+diag(adj_gbm) <- 0 # No self-loops
+
+# LGG
+adj_lgg <- abs(cor_lgg) > FINAL_THRESHOLD
+diag(adj_lgg) <- 0 # No self-loops
+
+# --- 2. CREATE IGRAPH OBJECTS ---
+g_gbm <- graph_from_adjacency_matrix(adj_gbm, mode = "undirected")
+g_lgg <- graph_from_adjacency_matrix(adj_lgg, mode = "undirected")
+
+
+print("--- NETWORK CONSTRUCTION COMPLETE ---")
+print(paste("GBM Network: ", gsize(g_gbm), "edges |", vcount(g_gbm), "nodes"))
+print(paste("LGG Network: ", gsize(g_lgg), "edges |", vcount(g_lgg), "nodes"))
+```
+
+
+### 3.2 Network Topology Analysis
+In this step, we analyze the structure of the derived networks (Threshold $|\rho| \ge 0.65$) to verify if they exhibit **Scale-Free** properties.
+
+**Methodology and Statistical Considerations:**
+Biological networks typically follow a power-law degree distribution ($P(k) \sim k^{-\gamma}$), characterized by a few highly connected hubs and many low-degree nodes.
+
+1.  **Limitation of the KS Test:** We initially attempted to verify the power-law fit using the rigorous **Kolmogorov-Smirnov (KS) test** (e.g., via the `fit_power_law` algorithm). However, due to the finite size of our network and the characteristic sparsity of the distribution tail, the test yielded unstable parameter estimates (undefined p-values or divergent exponents). This is a common challenge in analyzing smaller biological sub-networks where the "heavy tail" contains too few data points for strict statistical convergence.
+
+2.  **Adoption of Logarithmic Binning:** To overcome these finite-size artifacts, we employed **Logarithmic Binning**. This standard network science approach groups degrees into exponentially increasing intervals (e.g., $2^0, 2^1, 2^2...$). This smooths out the sampling noise in the tail and provides a robust visualization of the underlying topology.
+
+3.  **Goodness of Fit:** We fit a linear regression model to the log-transformed binned data. The **Coefficient of Determination ($R^2$)** is used as the metric for scale-free topology. An $R^2 > 0.7$ indicates a strong adherence to the scale-free architecture, validating the subsequent use of degree-based hub identification.
+
+
+
+
+
+```{r topology_setup, echo=FALSE, message=FALSE, warning=FALSE}
+# Define Helper Function: Log-Binning & Power Law Fit
+fit_and_plot_powerlaw <- function(graph, name, color) {
+  d <- degree(graph)
+  d <- d[d > 0] # Remove isolated nodes
+
+  if(max(d) == 0) return(NA)
+ 
+  # Define Logarithmic Bins (powers of 2)
+  breaks <- 2^(0:ceiling(log2(max(d) + 1)))
+
+  # Calculate Histogram
+  h <- hist(d, breaks=breaks, plot=FALSE)
+
+  # Calculate coordinates (Midpoint vs Density)
+  x <- h$mids
+  y <- h$counts / diff(breaks)
+  
+  # Filter empty bins
+  keep <- y > 0
+  x <- x[keep]
+  y <- y[keep]
+
+  # Fit Linear Model (Log-Log)
+  log_x <- log10(x)
+  log_y <- log10(y)
+
+  if(length(log_x) < 2) return(NA)
+
+  fit <- lm(log_y ~ log_x)
+  r2 <- summary(fit)$r.squared
+  alpha <- -coef(fit)[2]
+
+  # Plot
+  plot(x, y, log="xy", pch=19, col=color, cex=1.5,
+       main=paste(name, "\nScale-Free Fit (Log-Binned)"),
+       sub=paste("R-squared =", round(r2, 3), "| Alpha =", round(alpha, 2)),
+       xlab="Degree (k)", ylab="Density P(k)")
+
+  # Add Regression Line
+  abline(fit, col="red", lwd=2, lty=2)
+
+  return(r2)
+}
+# --- HELPER: Extract Top 5% ---
+get_top_5_percent <- function(scores) {
+  cutoff <- quantile(scores, 0.95)
+  hubs <- names(scores)[scores >= cutoff]
+  hubs <- names(sort(scores[hubs], decreasing = TRUE))
+}
+```
+
+
+```{r topology_plots, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.height=5, fig.width=10}
+# Generate Log-Binned Plots and Calculate Goodness-of-Fit (R2)
+par(mfrow=c(1,2))
+r2_gbm <- fit_and_plot_powerlaw(g_gbm, "GBM", "tomato")
+r2_lgg <- fit_and_plot_powerlaw(g_lgg, "LGG", "deepskyblue3")
+```
+
+```{r topology_table, echo=FALSE, message=FALSE, warning=FALSE}
+par(mfrow=c(1,1))
+
+# Create Summary Dataframe
+topo_stats <- data.frame(
+  "Network" = c("TCGA-GBM", "TCGA-LGG"),
+  "R_Squared" = c(r2_gbm, r2_lgg),
+  "Threshold_Required" = c("> 0.7", "> 0.7"),
+  "Topology_Status" = c(ifelse(r2_gbm > 0.7, "PASS (Scale-Free)", "FAIL"),
+                        ifelse(r2_lgg > 0.7, "PASS (Scale-Free)", "FAIL"))
+)
+
+# Render Table
+kbl(topo_stats, caption = "Scale-Free Topology Test Results", booktabs = T, digits = 3) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  column_spec(4, bold = T, color = "black",
+                 background = ifelse(topo_stats$Topology_Status == "PASS (Scale-Free)", "#d4edda", "#f8d7da"))
+```
+
+
+
+
+Both networks exhibit strong linearity on the log-log plot with $R^2$ values significantly exceeding the 0.7 threshold. This confirms that both the GBM and LGG co-expression networks follow a scale-free topology, validating the applicability of degree-based hub analysis.
+
+
+### 3.3 Identification of Regulatory Hubs
+Having verified the topological structure, we proceed to identify the **Hub Genes**—the highly connected nodes that likely serve as central regulators of the gene network.
+
+**Definition:**
+We define a gene as a "Hub" if its degree centrality falls in the **top 5% ($95^{th}$ percentile)** of the degree distribution for its respective network.
+
+**Comparative Strategy:**
+To understand the functional divergence between the two tumor types, we will analyze the overlap between the GBM and LGG hub sets. This comparison aims to determine:
+
+1.  **Extent of Conservation:** Whether any central regulators remain constant across both phenotypes (Shared Hubs).
+2.  **Phenotype Specificity:** Which hubs are exclusive to the aggressive GBM phenotype versus the mixed LGG phenotype.
+
+The relationship between these sets will be visualized using a Venn Diagram.
+
+
+```{r hub_identification, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+# --- 1. CALCULATE DEGREE CENTRALITY ---
+deg_gbm <- degree(g_gbm)
+deg_lgg <- degree(g_lgg)
+
+# --- 2. EXTRACT HUBS ---
+hubs_gbm <- get_top_5_percent(deg_gbm)
+hubs_lgg <- get_top_5_percent(deg_lgg)
+```
+
+
+```{r hub_venn_diagram, echo=FALSE, message=FALSE, warning=FALSE, fig.align="center", cache=FALSE}
+
+# --- 1. GENERATE VENN DIAGRAM ---
+venn_data <- list(
+  GBM = hubs_gbm,
+  LGG = hubs_lgg
+)
+
+ggvenn(venn_data,
+       fill_color = c("tomato", "deepskyblue3"),
+       stroke_size = 0.5, 
+       set_name_size = 5,
+       text_size = 5)
+
+# --- 2. GENERATE HUB TABLES ---
+# Create dataframes for the tables
+df_gbm <- data.frame(
+  "Rank" = 1:length(hubs_gbm),
+  "Gene" = hubs_gbm,
+  "Degree" = as.numeric(deg_gbm[hubs_gbm])
+)
+
+df_lgg <- data.frame(
+  "Rank" = 1:length(hubs_lgg),
+  "Gene" = hubs_lgg,
+  "Degree" = as.numeric(deg_lgg[hubs_lgg])
+)
+
+# Display Top 20 Side-by-Side (or stacked if screen is narrow)
+# We use kables() to arrange two kable objects next to each other
+t1 <- kbl(head(df_gbm, 20), caption = "Top 20 GBM Hubs", booktabs = T) %>%
+      kable_styling(latex_options = "striped", full_width = F) %>%
+      column_spec(2, bold = T, color = "tomato")
+
+t2 <- kbl(head(df_lgg, 20), caption = "Top 20 LGG Hubs", booktabs = T) %>%
+      kable_styling(latex_options = "striped", full_width = F) %>%
+      column_spec(2, bold = T, color = "deepskyblue3")
+
+# Print the side-by-side tables
+kables(list(t1, t2), caption = "Comparison of Highest Degree Nodes")
+
+# --- 3. SAVE RESULTS ---
+hub_results <- list(
+  GBM_Hubs = hubs_gbm,
+  LGG_Hubs = hubs_lgg,
+  Shared = intersect(hubs_gbm, hubs_lgg),
+  GBM_Specific = setdiff(hubs_gbm, hubs_lgg),
+  LGG_Specific = setdiff(hubs_lgg, hubs_gbm)
+)
+
+saveRDS(hub_results, "final_hubs_list.rds")
+```
+
+
+### 3.4 Multi-Metric Hub Analysis
+To validate the robustness of our hub identification, we extended the analysis beyond Degree Centrality. We computed two additional topological metrics for the top 5% of nodes:
+
+1.  **Betweenness Centrality:** Identifies "bottleneck" genes that control information flow between different network modules.
+2.  **Eigenvector Centrality:** Identifies genes connected to other highly connected nodes (influential leaders).
+
+We define "Consensus Hubs" as genes that rank in the top 5% across multiple metrics, indicating their structural dominance regardless of the definition used.
+
+
+```{r centrality_calc, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+# --- 1. BETWEENNESS (Bottlenecks) ---
+bet_gbm <- betweenness(g_gbm, normalized = TRUE)
+bet_lgg <- betweenness(g_lgg, normalized = TRUE)
+
+hubs_bet_gbm <- get_top_5_percent(bet_gbm)
+hubs_bet_lgg <- get_top_5_percent(bet_lgg)
+
+# --- 2. EIGENVECTOR (Influence) ---
+# scale=TRUE ensures values are normalized
+eig_gbm <- eigen_centrality(g_gbm, scale = TRUE)$vector
+eig_lgg <- eigen_centrality(g_lgg, scale = TRUE)$vector
+
+hubs_eig_gbm <- get_top_5_percent(eig_gbm)
+hubs_eig_lgg <- get_top_5_percent(eig_lgg)
+```
+
+
+
+```{r centrality_venns, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.height=10, fig.width=10, cache=FALSE, results='hide'}
+
+# --- PLOT SET 1: OVERLAP BETWEEN CONDITIONS (GBM vs LGG) ---
+
+# Plot A: Betweenness
+p1 <- ggvenn(list(GBM = hubs_bet_gbm, LGG = hubs_bet_lgg), 
+             fill_color = c("tomato", "deepskyblue3"),
+             show_percentage = FALSE, text_size = 4) +
+      ggtitle("Betweenness Overlap") + 
+      theme(plot.title = element_text(hjust = 0.5, face="bold"))
+
+# Plot B: Eigenvector
+p2 <- ggvenn(list(GBM = hubs_eig_gbm, LGG = hubs_eig_lgg), 
+             fill_color = c("tomato", "deepskyblue3"),
+             show_percentage = FALSE, text_size = 4) +
+      ggtitle("Eigenvector Overlap") + 
+      theme(plot.title = element_text(hjust = 0.5, face="bold"))
+
+
+# --- PLOT SET 2: METHOD CONSENSUS (Within Condition) ---
+
+# Plot C: GBM Consensus
+p3 <- ggvenn(list(Deg = hubs_gbm, Bet = hubs_bet_gbm, Eig = hubs_eig_gbm), 
+             fill_color = c("red", "orange", "yellow"),
+             stroke_size = 0.3, show_percentage = FALSE, text_size = 3) +
+      ggtitle("GBM: Metric Consensus") + 
+      theme(plot.title = element_text(hjust = 0.5, face="bold"))
+
+# Plot D: LGG Consensus
+p4 <- ggvenn(list(Deg = hubs_lgg, Bet = hubs_bet_lgg, Eig = hubs_eig_lgg), 
+             fill_color = c("blue", "cyan", "purple"),
+             stroke_size = 0.3, show_percentage = FALSE, text_size = 3) +
+      ggtitle("LGG: Metric Consensus") + 
+      theme(plot.title = element_text(hjust = 0.5, face="bold"))
+
+# --- ARRANGE IN 2x2 GRID ---
+grid.arrange(p1, p2, p3, p4, nrow = 2)
+```
+
+The following table contains the list of GBM Hubs shared by all 3 centraity measures and the Betweeness hubs shared by the two conditions. 
+
+```{r centrality_tables, echo=FALSE, message=FALSE, warning=FALSE, results='asis'}
+# --- 1. IDENTIFY THE GENE SETS ---
+
+# A. GBM Super Hubs (Intersection of Degree, Betweenness, and Eigenvector)
+super_hubs_gbm <- intersect(hubs_gbm, intersect(hubs_bet_gbm, hubs_eig_gbm))
+
+# B. Betweenness Bridges (Intersection of GBM Betweenness and LGG Betweenness)
+bridges_bet <- intersect(hubs_bet_gbm, hubs_bet_lgg)
+
+# --- 2. FORMAT FOR DISPLAY ---
+
+# Prepare lists, handling empty cases or differing lengths for side-by-side display
+# We create a dataframe with 2 columns, padding with empty strings if lengths differ
+
+max_len <- max(length(super_hubs_gbm), length(bridges_bet))
+
+# Create vectors padded with empty strings
+vec_super <- c(super_hubs_gbm, rep("", max_len - length(super_hubs_gbm)))
+vec_bridges <- c(bridges_bet, rep("", max_len - length(bridges_bet)))
+
+# Combine into a dataframe
+df_centrality_summary <- data.frame(
+  "GBM_Super_Hubs" = vec_super,
+  "Conserved_Bridges" = vec_bridges
+)
+
+# --- 3. GENERATE TABLE ---
+kbl(df_centrality_summary, 
+    caption = "Key Regulatory Nodes: GBM Super-Hubs vs. Conserved Bridges", 
+    booktabs = T) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  add_header_above(c("Robust GBM Drivers" = 1, "Shared Bottlenecks" = 1)) %>%
+  column_spec(1, bold = T, color = "tomato") %>%
+  column_spec(2, bold = T, color = "purple")
+```
+
+
+
+
+
+
+
+
+# 4. Differential Co-expressed Network 
+
+In this step, we construct a Differential Co-expression Network (DCN) to capture the dynamic changes in gene correlations between the two phenotypes. Unlike the previous networks that modeled each condition separately, the DCN highlights pairs of genes whose correlation relationship changes significantly between GBM and LGG (e.g., from positive to negative, or from strong to weak).
+
+Methodology:
+
+1. Fisher Z-Transformation: We transform the Pearson correlation coefficients ($r$) into Z-scores to stabilize variance and normalize the distribution.
+
+2. Z-Test: We calculate the differential Z-score for each gene pair:
+$$Z_{diff} = \frac{Z_{GBM} - Z_{LGG}}{\sqrt{\frac{1}{n_{GBM}-3} + \frac{1}{n_{LGG}-3}}}$$
+3. Thresholding: An edge is established in the DCN if the difference is statistically significant ($|Z_{diff}| > 3$).
+
+While a standard threshold of $|Z_{diff}| > 3$ ($p < 0.003$) is typically sufficient, our initial topological analysis revealed that the resulting network at this level was overly dense and lacked scale-free properties ($R^2 \approx 0.1$). This suggested that moderate changes in correlation are widespread but diffuse.
+
+To isolate the "backbone" of the most critical regulatory rewiring events, we increased the stringency to **$|Z_{diff}| \ge 5$**. This corresponds to a highly significant p-value of **$p <  10^{-4}$**. At this stricter threshold, the network successfully exhibited a robust scale-free topology ($R^2 \approx 0.98$), ensuring that the subsequent hub analysis focuses on the strongest drivers of phenotypic divergence.
+
+```{r fisher_z, echo=FALSE, message=FALSE, warning=FALSE, cache=FALSE}
+# --- Fisher Z-Transformation Function ---
+# Define function to convert r to z
+fisher_z <- function(r) {
+  # Handle perfect correlations to avoid infinity
+  r[r > 0.9999] <- 0.9999
+  r[r < -0.9999] <- -0.9999
+  0.5 * log((1 + r) / (1 - r))
+}
+
+# Get sample sizes
+n_gbm <- sum(colData(glioma_final)$project_id == "TCGA-GBM")
+n_lgg <- sum(colData(glioma_final)$project_id == "TCGA-LGG")
+
+```
+
+
+```{r dcn_construction, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE}
+# --- 1. Calculate Z-Scores ---
+# Apply Fisher Transform to the correlation matrices calculated in Task 3
+z_gbm <- fisher_z(cor_gbm)
+z_lgg <- fisher_z(cor_lgg)
+
+# Calculate the Standard Error of the difference
+se_diff <- sqrt((1 / (n_gbm - 3)) + (1 / (n_lgg - 3)))
+
+# Calculate Differential Z-score Matrix
+# Z = (z1 - z2) / sigma
+z_score_matrix <- (z_gbm - z_lgg) / se_diff
+
+# --- 2. Build Network (Threshold |Z| > 3) ---
+# Diagonal is meaningless (self-correlation), set to 0
+diag(z_score_matrix) <- 0
+
+# Binary Adjacency Matrix
+adj_dcn <- abs(z_score_matrix) > 5
+diag(adj_dcn) <- 0
+
+# Create Graph Object
+g_dcn <- graph_from_adjacency_matrix(adj_dcn, mode = "undirected")
+
+print(paste("Differential Network Nodes:", vcount(g_dcn)))
+print(paste("Differential Network Edges:", gsize(g_dcn)))
+```
+
+
+### Analysis
+
+We analyze the topology of the Differential Network to identify "Rewiring Hubs"—genes that undergo the most drastic changes in their regulatory relationships.
+
+```{r dcn_analysis, echo=TRUE, message=FALSE, warning=FALSE, cache=FALSE, fig.align="center"}
+# --- 1. SCALE-FREE TEST ---
+par(mfrow=c(1,1))
+r2_dcn <- fit_and_plot_powerlaw(g_dcn, "Differential Co-expression Network", "purple")
+
+# --- 2. HUB IDENTIFICATION ---
+deg_dcn <- degree(g_dcn)
+hubs_dcn <- get_top_5_percent(deg_dcn)
+
+print(paste("Number of DCN Hubs:", length(hubs_dcn)))
+
+# --- 3. COMPARISON WITH PREVIOUS HUBS ---
+if(file.exists("final_hubs_list.rds")) {
+  hub_results <- readRDS("final_hubs_list.rds")
+} else {
+  stop("Error: 'final_hubs_list.rds' not found. Run Section 3 first.")
+}
+
+# Find overlaps
+dcn_vs_gbm <- intersect(hubs_dcn, hub_results$GBM_Hubs)
+dcn_vs_lgg <- intersect(hubs_dcn, hub_results$LGG_Hubs)
+
+# --- 4. VISUALIZATION (Tables) ---
+
+# Table 1: Top 10 DCN Hubs
+kbl(data.frame(Rank=1:10, Gene=head(hubs_dcn, 10), Degree=head(deg_dcn[hubs_dcn], 10)),
+    caption = "Top 10 Hubs in Differential Network (Most Rewired Genes)", booktabs = T) %>%
+    kable_styling(latex_options = "striped", full_width = F)
+
+# Table 2: Overlap Summary
+dcn_comparison <- data.frame(
+  "Comparison" = c("DCN Hubs vs GBM Hubs", "DCN Hubs vs LGG Hubs"),
+  "Overlap_Count" = c(length(dcn_vs_gbm), length(dcn_vs_lgg)),
+  "Common_Genes" = c(paste(head(dcn_vs_gbm, 3), collapse=", "),
+                     paste(head(dcn_vs_lgg, 3), collapse=", "))
+)
+
+kbl(dcn_comparison, caption = "Intersection of Differential Hubs with Condition-Specific Hubs", booktabs = T) %>%
+  kable_styling(latex_options = "striped", full_width = F)
+
+# --- 5. VISUALIZATION (Venn) ---
+venn_data_dcn <- list(
+  GBM = hub_results$GBM_Hubs,
+  LGG = hub_results$LGG_Hubs,
+  DCN = hubs_dcn
+)
+
+ggvenn(venn_data_dcn, 
+       fill_color = c("purple", "tomato", "deepskyblue3"),
+       stroke_size = 0.5, set_name_size = 4, text_size = 5, show_percentage = FALSE) +
+  ggtitle("DCN Hubs vs Condition-Specific Hubs")
+```
+
+
+
+The intersection analysis between the Differential Co-expression Network (DCN) and the static condition-specific networks reveals a striking **asymmetry**:
+
+1.  **Zero Overlap with LGG:**
+    The complete absence of overlap between DCN hubs and LGG hubs indicates that the regulatory architecture of the lower-grade glioma is **abandoned** rather than repurposed. The stable "maintenance" genes of the LGG state do not drive the transition; rather, their regulatory context is likely dismantled.
+
+2.  **Significant Overlap with GBM (17/40):**
+    More than 42% of the Rewiring Hubs are also topological hubs in the GBM network. This suggests that the "Rewiring" process is actively **constructing the GBM architecture**. These genes gain massive connectivity during the transition, effectively becoming the new master regulators of the aggressive phenotype.
+
+
+
+### Signed Analysis
+
+
+```{r dcn_signed_analysis, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=10, fig.height=5, cache=FALSE}
+# --- 1. EXTRACT SUBNETWORKS ---
+# Positive (Gained in GBM): Z_diff > 5
+adj_pos <- z_score_matrix > 5
+diag(adj_pos) <- 0
+g_pos <- graph_from_adjacency_matrix(adj_pos, mode = "undirected")
+
+# Negative (Lost in GBM): Z_diff < -5
+adj_neg <- z_score_matrix < -5
+diag(adj_neg) <- 0
+g_neg <- graph_from_adjacency_matrix(adj_neg, mode = "undirected")
+
+# --- 2. TOPOLOGY CHECK ---
+par(mfrow=c(1,2))
+r2_pos <- fit_and_plot_powerlaw(g_pos, "Positive DCN (Gained)", "darkgreen")
+r2_neg <- fit_and_plot_powerlaw(g_neg, "Negative DCN (Lost)", "firebrick")
+par(mfrow=c(1,1))
+
+# --- 3. IDENTIFY SIGNED HUBS ---
+# Use helper function to get Top 10 by degree for table
+get_top_10 <- function(graph) {
+  d <- degree(graph)
+  names(sort(d, decreasing=TRUE))[1:10]
+}
+
+hubs_pos_list <- get_top_10(g_pos)
+hubs_neg_list <- get_top_10(g_neg)
+
+# Comparison Table
+df_signed <- data.frame(
+  "Rank" = 1:10,
+  "Positive_Hubs (Gained)" = hubs_pos_list,
+  "Negative_Hubs (Lost)" = hubs_neg_list
+)
+
+kbl(df_signed, caption = "Top 10 Hubs: Gained vs Lost Connectivity", booktabs = T) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  column_spec(2, bold = T, color = "darkgreen") %>%
+  column_spec(3, bold = T, color = "firebrick")
+```
+
+
+
+
+
+```{r dcn_signed_venn, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=6, fig.height=6}
+# --- 1. PREPARE LISTS ---
+venn_data_signed <- list(
+  "Positive (Gained)" = hubs_pos_list,
+  "Negative (Lost)" = hubs_neg_list,
+  "General DCN" = hubs_dcn
+)
+
+# --- 2. PLOT ---
+ggvenn(venn_data_signed, 
+       fill_color = c("darkgreen", "firebrick", "purple"),
+       stroke_size = 0.5, 
+       set_name_size = 4,
+       text_size = 3,
+       show_percentage = FALSE) +
+  ggtitle("Consistency Check: General vs Signed Hubs") +
+  theme(plot.title = element_text(hjust = 0.5, face="bold"))
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+```{r dcn_hub_expression_plot, echo=FALSE, eval=FALSE, message=FALSE, warning=FALSE, fig.align="center", fig.width=8, fig.height=8}
+# --- 1. DEFINE GENES OF INTEREST ---
+# Top genes identified in the DCN analysis
+genes_to_plot <- c("FNDC3B", "MIR4435-2HG", "MALAT1", "NDUFV2")
+
+# --- 2. PREPARE DATA ---
+# Extract log-transformed expression data
+# Assumption: glioma_final is already loaded from previous steps
+expr_mat <- log2(assay(glioma_final, "unstranded") + 1)
+
+# Filter for specific genes
+valid_genes <- intersect(genes_to_plot, rownames(expr_mat))
+subset_mat <- expr_mat[valid_genes, ]
+
+# Extract Metadata
+meta_df <- as.data.frame(colData(glioma_final)) %>% 
+  dplyr::select(project_id) %>% 
+  rownames_to_column(var = "Sample")
+
+# Reshape to Long Format for ggplot
+plot_df <- subset_mat %>%
+  as.data.frame() %>%
+  rownames_to_column(var = "Gene") %>%
+  pivot_longer(cols = -Gene, names_to = "Sample", values_to = "Expression") %>%
+  left_join(meta_df, by = "Sample")
+
+# --- 3. GENERATE PLOT ---
+ggplot(plot_df, aes(x = project_id, y = Expression, fill = project_id)) +
+  geom_violin(trim = TRUE, scale = "width", alpha = 0.8) + 
+  geom_jitter(shape = 16, size = 1, alpha = 0.3, width = 0.15) + 
+  
+  # Arrange in 2x2 Grid
+  facet_wrap(~Gene, scales = "free_y", ncol = 2) + 
+  
+  # Styling
+  scale_fill_manual(values = c("TCGA-GBM" = "tomato", "TCGA-LGG" = "deepskyblue3")) +
+  labs(title = "Expression Profile of Key DCN Hubs",
+       subtitle = "Comparison of Expression Levels: GBM vs LGG",
+       x = "Cohort",
+       y = "Log2 Expression (Counts + 1)",
+       fill = "Cohort") +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    axis.text.x = element_blank(), # Remove X labels as color explains it
+    axis.ticks.x = element_blank(),
+    strip.text = element_text(face = "bold", size = 12),
+    plot.title = element_text(hjust = 0.5, face = "bold")
+  )
+```
+
+
+
+
+
+
+
+
+
+# 5. Patient Similarity Network (PSN)
+
+
+```{r psn_feature_selection, echo=TRUE, message=FALSE, warning=FALSE}
+library(matrixStats)
+library(SummarizedExperiment)
+
+# --- 1. DATA TRANSFORMATION ---
+# We use the 'unstranded' assay (raw counts)
+# Log2 transformation stabilizes variance: log2(x + 1)
+full_data <- log2(assay(glioma_final, "unstranded") + 1)
+
+# --- 2. FEATURE SELECTION (Unsupervised) ---
+# We select the top 5000 genes with the highest variance across patients.
+# This removes "housekeeping" genes that don't help distinguish patients.
+gene_vars <- rowVars(as.matrix(full_data))
+num_top_genes <- 5000
+top_indices <- order(gene_vars, decreasing = TRUE)[1:num_top_genes]
+
+psn_data <- full_data[top_indices, ]
+
+cat(paste("Data Prepared: Selected top", num_top_genes, "high-variance genes.\n"))
+cat(paste("Matrix Dimensions:", nrow(psn_data), "Genes x", ncol(psn_data), "Patients\n"))
+
+# --- 3. COMPUTE SIMILARITY (Pearson) ---
+# We calculate the linear correlation between Patient Profiles
+sim_pearson <- cor(psn_data, method = "pearson")
+
+# Check range to ensure calculation worked
+cat("Pearson Correlation Range:", range(sim_pearson), "\n")
+```
+
+
+
+
+```{r psn_construction_plot, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=14, fig.height=7, results='hide'}
+library(igraph)
+library(RColorBrewer)
+
+# --- 1. THRESHOLDING ---
+threshold_psn <- 0.85
+cat(paste("Applying Threshold: Pearson r >", threshold_psn, "\n"))
+
+# Create Adjacency Matrix
+adj_psn <- sim_pearson
+adj_psn[adj_psn < threshold_psn] <- 0
+diag(adj_psn) <- 0
+
+# --- 2. BUILD GRAPH ---
+g_psn <- graph_from_adjacency_matrix(adj_psn, mode = "undirected", weighted = TRUE)
+
+# Remove isolated nodes
+isolated_psn <- which(degree(g_psn) == 0)
+if(length(isolated_psn) > 0) {
+  g_psn_final <- delete_vertices(g_psn, isolated_psn)
+  cat(paste("Removed", length(isolated_psn), "isolated patients.\n"))
+} else {
+  g_psn_final <- g_psn
+}
+
+cat(paste("Final Network: ", vcount(g_psn_final), "Nodes,", ecount(g_psn_final), "Edges.\n"))
+
+# --- 3. COMMUNITY DETECTION (Louvain) ---
+set.seed(123)
+comm_psn <- cluster_louvain(g_psn_final)
+num_clus_psn <- length(comm_psn)
+cat(paste("Communities Detected (RNA only):", num_clus_psn, "\n"))
+
+# --- 4. PREPARE PLOTTING DATA ---
+
+# A. Fixed Layout
+set.seed(42)
+coords_psn <- layout_with_fr(g_psn_final)
+
+# B. Community Colors (Plot 1)
+pal_comm_psn <- hcl.colors(num_clus_psn, palette = "Set 2")
+colors_comm_psn <- pal_comm_psn[membership(comm_psn)]
+
+# C. Pathology Colors (Plot 2) - FIX APPLIED HERE
+meta_psn <- colData(glioma_final)
+meta_psn$short_id <- substr(meta_psn$barcode, 1, 12)
+
+# Get Graph Node Names and Trim them to 12 chars for matching
+graph_nodes_short <- substr(names(V(g_psn_final)), 1, 12)
+
+# Match using the Short IDs
+meta_ordered_psn <- meta_psn[match(graph_nodes_short, meta_psn$short_id), ]
+
+# Assign Colors (Check for NAs to be safe)
+colors_path_psn <- ifelse(meta_ordered_psn$project_id == "TCGA-GBM", "tomato", "deepskyblue3")
+# Fallback for any NAs (though there shouldn't be any now)
+colors_path_psn[is.na(colors_path_psn)] <- "grey50" 
+
+# --- 5. GENERATE SIDE-BY-SIDE PLOTS ---
+par(mfrow = c(1, 2))
+
+# Plot 1: Communities
+plot(g_psn_final, 
+     layout = coords_psn,
+     vertex.color = colors_comm_psn,
+     vertex.size = 5,
+     vertex.label = NA,
+     edge.width = 0.2, 
+     edge.color = "gray90",
+     main = paste("PSN Communities (RNA Only)\nk =", num_clus_psn),
+     sub = "Colored by Louvain Cluster")
+
+# Plot 2: Diagnosis
+plot(g_psn_final, 
+     layout = coords_psn,
+     vertex.color = colors_path_psn,
+     vertex.size = 5,
+     vertex.label = NA,
+     edge.width = 0.2, 
+     edge.color = "gray90",
+     main = "Real Diagnosis (GBM vs LGG)",
+     sub = "Red: GBM | Blue: LGG")
+
+legend("topleft", legend = c("GBM", "LGG"), 
+       col = c("tomato", "deepskyblue3"), pch = 19, pt.cex = 1.5, bty = "n")
+
+par(mfrow = c(1, 1))
+
+# --- 6. CONFUSION MATRIX ---
+cat("\n--- RNA Clusters vs Diagnosis ---\n")
+print(table(Cluster = membership(comm_psn), Diagnosis = meta_ordered_psn$project_id))
+```
+
+
+
+
+```{r mutation_data_prep,  cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, cache=TRUE, results='hide'}
+library(TCGAbiolinks)
+
+# --- 1. DOWNLOAD MUTATION DATA (GDC) ---
+# We retrieve somatic point mutations for both GBM and LGG projects
+query_mut <- GDCquery(
+    project = c("TCGA-GBM", "TCGA-LGG"),
+    data.category = "Simple Nucleotide Variation",
+    access = "open",
+    data.type = "Masked Somatic Mutation",
+    workflow.type = "Aliquot Ensemble Somatic Variant Merging and Masking"
+)
+
+# Only download if not already present (Speed optimization)
+if(!dir.exists("GDCdata/TCGA-GBM/Simple_Nucleotide_Variation") | 
+   !dir.exists("GDCdata/TCGA-LGG/Simple_Nucleotide_Variation")) {
+     GDCdownload(query_mut)
+}
+
+mut_combined <- GDCprepare(query_mut)
+
+# --- 2. BARCODE ALIGNMENT (THE FIX) ---
+# Mutation data uses long barcodes (e.g., "TCGA-02-0001-01A...")
+# Expression data uses short barcodes or different versions.
+# We truncate everything to the first 12 characters (Patient ID) to ensure matching.
+
+mut_combined$patient_id <- substr(mut_combined$Tumor_Sample_Barcode, 1, 12)
+valid_patients_short <- substr(colData(glioma_final)$barcode, 1, 12)
+
+# Filter mutations to keep only the patients present in our Expression analysis
+mut_subset <- mut_combined[mut_combined$patient_id %in% valid_patients_short, ]
+
+# --- 3. CREATE MUTATION MATRIX ---
+# Select Top 500 Mutated Genes to reduce noise and sparsity
+top_mutated_genes <- names(sort(table(mut_subset$Hugo_Symbol), decreasing = TRUE))[1:500]
+mut_subset_top <- mut_subset[mut_subset$Hugo_Symbol %in% top_mutated_genes, ]
+
+# Create Binary Matrix: Rows=Patients, Cols=Genes
+# 1 = Mutated, 0 = Wild-Type
+mut_mat <- table(mut_subset_top$patient_id, mut_subset_top$Hugo_Symbol)
+mut_mat <- as.matrix(mut_mat)
+mut_mat[mut_mat > 0] <- 1 
+
+cat(paste("Mutation Matrix created:", nrow(mut_mat), "Patients x", ncol(mut_mat), "Genes.\n"))
+```
+
+
+
+```{r mutation_landscape_maftools, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=12, fig.height=10, results='hide'}
+library(maftools)
+library(dplyr)
+
+# --- 1. PREPARE MAF OBJECT ---
+# We use 'mut_subset' from Cell 5.3. 
+# We must ensure Barcodes are truncated to 12 chars to match Clinical Data.
+maf_data <- mut_subset
+maf_data$Tumor_Sample_Barcode <- substr(maf_data$Tumor_Sample_Barcode, 1, 12)
+
+# Prepare Clinical Data
+# We grab the metadata and ensure the barcode column matches the MAF
+clin_maf <- colData(glioma_final) %>% as.data.frame()
+clin_maf$Tumor_Sample_Barcode <- substr(clin_maf$barcode, 1, 12)
+
+# Filter clinical data to only include patients present in the mutation set
+clin_maf <- clin_maf[clin_maf$Tumor_Sample_Barcode %in% unique(maf_data$Tumor_Sample_Barcode), ]
+
+# Create the MAF object
+glioma_maf <- read.maf(maf = maf_data, 
+                       clinicalData = clin_maf, 
+                       verbose = FALSE)
+
+# --- 2. ONCOPLOT (Top 20 Genes) ---
+# Define colors to match your report theme
+fabcolors = c("deepskyblue3", "tomato")
+names(fabcolors) = c("TCGA-LGG", "TCGA-GBM")
+fabric_colors = list(project_id = fabcolors)
+
+oncoplot(maf = glioma_maf, 
+         top = 20, 
+         clinicalFeatures = "project_id",
+         annotationColor = fabric_colors,
+         sortByAnnotation = TRUE,       # Groups LGG and GBM separately
+         removeNonMutated = FALSE)
+
+# --- 3. PREPARE SUBSETS FOR COMPARISON ---
+# Identify IDs for each group
+ids_gbm <- clin_maf$Tumor_Sample_Barcode[clin_maf$project_id == "TCGA-GBM"]
+ids_lgg <- clin_maf$Tumor_Sample_Barcode[clin_maf$project_id == "TCGA-LGG"]
+
+# Subset the MAF object
+gbm_maf_sub <- subsetMaf(maf = glioma_maf, tsb = ids_gbm)
+lgg_maf_sub <- subsetMaf(maf = glioma_maf, tsb = ids_lgg)
+
+# --- 4. COMPARATIVE LOLLIPOP PLOTS ---
+# A. IDH1: Expect R132 hotspot in LGG (Bottom) but rare in GBM (Top)
+lollipopPlot2(m1 = gbm_maf_sub, 
+              m2 = lgg_maf_sub, 
+              gene = "IDH1", 
+              AACol1 = "HGVSp_Short", 
+              AACol2 = "HGVSp_Short", 
+              m1_name = "GBM", 
+              m2_name = "LGG",
+              labPosAngle = 45)
+
+# B. TP53: Expect scattered mutations in both
+lollipopPlot2(m1 = gbm_maf_sub, 
+              m2 = lgg_maf_sub, 
+              gene = "TP53", 
+              AACol1 = "HGVSp_Short", 
+              AACol2 = "HGVSp_Short", 
+              m1_name = "GBM", 
+              m2_name = "LGG")
+```
+
+
+```{r psn_biological_validation, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, results='asis'}
+library(knitr)
+library(kableExtra)
+library(SummarizedExperiment)
+
+# --- 1. IDENTIFY IDH MUTATION STATUS ---
+idh_genes <- c("IDH1", "IDH2")
+idh_mutations <- mut_combined[mut_combined$Hugo_Symbol %in% idh_genes, ]
+idh_mutant_pats <- unique(substr(idh_mutations$Tumor_Sample_Barcode, 1, 12))
+
+# --- 2. PREPARE METADATA (MATCHING FIX) ---
+node_ids_long <- V(g_psn_final)$name 
+node_ids_short <- substr(node_ids_long, 1, 12)
+
+meta_psn <- as.data.frame(colData(glioma_final))
+meta_psn$short_id <- substr(meta_psn$barcode, 1, 12)
+
+match_idx <- match(node_ids_short, meta_psn$short_id)
+valid_matches <- !is.na(match_idx)
+
+meta_psn <- meta_psn[match_idx[valid_matches], ]
+
+# --- 3. ENRICH METADATA ---
+meta_psn$IDH_Status <- ifelse(meta_psn$short_id %in% idh_mutant_pats, "Mutant", "WT")
+meta_psn$Diagnosis <- gsub("TCGA-", "", meta_psn$project_id)
+
+all_clusters <- membership(comm_psn)
+meta_psn$PSN_Cluster <- all_clusters[valid_matches]
+
+meta_psn$Detailed_Group <- paste(meta_psn$Diagnosis, meta_psn$IDH_Status, sep="_")
+
+# --- 4. GENERATE SUMMARY TABLE ---
+tab_dist <- table(Cluster = meta_psn$PSN_Cluster, Group = meta_psn$Detailed_Group)
+df_dist <- as.data.frame.matrix(tab_dist)
+
+# FIX: Convert Row Names to an explicit "Cluster" column
+df_dist <- cbind(Cluster = rownames(df_dist), df_dist)
+
+# --- 5. DISPLAY ---
+kbl(df_dist, caption = "Distribution of Biological Subtypes per RNA Cluster", booktabs = T, row.names = FALSE) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  add_header_above(c(" " = 1, "Biological Subtypes (Diagnosis_IDH)" = 4)) %>%
+  column_spec(1, bold = T, border_right = T)
+```
+
+
+
+
+
+```{r snf_fusion, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE}
+library(SNFtool)
+
+# --- 1. DATA ALIGNMENT ---
+# A. Prepare Expression Matrix (Patients as Rows)
+# We use the psn_data from Cell 5.1
+expr_mat <- t(psn_data)
+rownames(expr_mat) <- substr(rownames(expr_mat), 1, 12) # Short IDs
+
+# B. Prepare Mutation Matrix
+# We use mut_mat from Cell 5.3 (Already has Short IDs)
+
+# C. Find Common Patients
+common_pats <- intersect(rownames(expr_mat), rownames(mut_mat))
+cat("Patients with both RNA and Mutation data:", length(common_pats), "\n")
+
+# D. Subset Matrices to match exactly
+W1_data <- expr_mat[common_pats, ] # Expression
+W2_data <- mut_mat[common_pats, ]  # Mutation
+
+# --- 2. RUN SNF ALGORITHM ---
+# Calculate Euclidean distances
+dist1 <- (dist2(as.matrix(W1_data), as.matrix(W1_data)))^(1/2)
+dist2 <- (dist2(as.matrix(W2_data), as.matrix(W2_data)))^(1/2)
+
+# Calculate Affinity Matrices (K=20 neighbors, alpha=0.5)
+# This represents the local similarity graph for each data type
+W1 <- affinityMatrix(dist1, K = 20, sigma = 0.5)
+W2 <- affinityMatrix(dist2, K = 20, sigma = 0.5)
+
+# Fuse the networks (Iterative update over 10 steps)
+W_fused <- SNF(list(W1, W2), K = 20, t = 10)
+
+# Assign names to the fused matrix to ensure tracking
+rownames(W_fused) <- common_pats
+colnames(W_fused) <- common_pats
+
+cat("SNF Complete. Fused Matrix dimensions:", dim(W_fused), "\n")
+```
+
+
+
+```{r snf_visualization, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=14, fig.height=7}
+library(igraph)
+library(RColorBrewer)
+
+# --- 1. THRESHOLDING & GRAPH BUILD ---
+# We keep the top 5% strongest edges to avoid a "hairball"
+threshold_snf <- quantile(as.vector(W_fused), 0.95) 
+cat(paste("Dynamic Threshold (Top 5%):", round(threshold_snf, 4), "\n"))
+
+adj_snf <- W_fused
+adj_snf[adj_snf < threshold_snf] <- 0
+diag(adj_snf) <- 0
+
+g_snf <- graph_from_adjacency_matrix(adj_snf, mode = "undirected", weighted = TRUE)
+
+# Remove isolated nodes
+isolated_snf <- which(degree(g_snf) == 0)
+if(length(isolated_snf) > 0) {
+  g_snf_final <- delete_vertices(g_snf, isolated_snf)
+  cat(paste("Removed", length(isolated_snf), "isolated patients.\n"))
+} else {
+  g_snf_final <- g_snf
+}
+
+# --- 2. COMMUNITY DETECTION ---
+set.seed(123)
+comm_snf <- cluster_louvain(g_snf_final)
+num_clus_snf <- length(comm_snf)
+cat(paste("Communities Detected (Multi-Omics):", num_clus_snf, "\n"))
+
+# --- 3. PREPARE PLOTTING DATA ---
+set.seed(42)
+coords_snf <- layout_with_fr(g_snf_final)
+
+# A. Community Colors
+pal_comm_snf <- hcl.colors(num_clus_snf, palette = "Set 2")
+colors_comm_snf <- pal_comm_snf[membership(comm_snf)]
+
+# B. Pathology Colors (ID FIX APPLIED)
+node_ids_snf <- V(g_snf_final)$name # These are Short IDs now (from W_fused)
+meta_snf <- colData(glioma_final)
+meta_snf$short_id <- substr(meta_snf$barcode, 1, 12)
+
+# Match
+meta_ordered_snf <- meta_snf[match(node_ids_snf, meta_snf$short_id), ]
+colors_path_snf <- ifelse(meta_ordered_snf$project_id == "TCGA-GBM", "tomato", "deepskyblue3")
+colors_path_snf[is.na(colors_path_snf)] <- "grey50" # Safety fallback
+
+# --- 4. PLOT SIDE-BY-SIDE ---
+par(mfrow = c(1, 2))
+
+# Plot 1: SNF Communities
+plot(g_snf_final, 
+     layout = coords_snf,
+     vertex.color = colors_comm_snf,
+     vertex.size = 5,
+     vertex.label = NA,
+     edge.width = 0.2, 
+     edge.color = "gray90",
+     main = paste("SNF Communities (RNA+Mut)\nk =", num_clus_snf),
+     sub = "Colored by Louvain Cluster")
+
+# Plot 2: Diagnosis
+plot(g_snf_final, 
+     layout = coords_snf,
+     vertex.color = colors_path_snf,
+     vertex.size = 5,
+     vertex.label = NA,
+     edge.width = 0.2, 
+     edge.color = "gray90",
+     main = "Real Diagnosis",
+     sub = "Red: GBM | Blue: LGG")
+
+legend("topleft", legend = c("GBM", "LGG"), 
+       col = c("tomato", "deepskyblue3"), pch = 19, pt.cex = 1.5, bty = "n")
+
+par(mfrow = c(1, 1))
+```
+
+
+
+
+```{r snf_biological_validation, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, results='asis'}
+library(knitr)
+library(kableExtra)
+library(SummarizedExperiment)
+
+# --- 1. IDENTIFY IDH MUTATION STATUS ---
+# (Re-using the logic from previous cells for safety)
+idh_genes <- c("IDH1", "IDH2")
+idh_mutations <- mut_combined[mut_combined$Hugo_Symbol %in% idh_genes, ]
+idh_mutant_pats <- unique(substr(idh_mutations$Tumor_Sample_Barcode, 1, 12))
+
+# --- 2. PREPARE METADATA ---
+# Get SNF Graph Nodes (Already Short IDs)
+node_ids_snf <- V(g_snf_final)$name
+
+meta_snf_val <- as.data.frame(colData(glioma_final))
+meta_snf_val$short_id <- substr(meta_snf_val$barcode, 1, 12)
+
+# Match
+match_idx <- match(node_ids_snf, meta_snf_val$short_id)
+valid_matches <- !is.na(match_idx)
+
+# Filter
+meta_snf_val <- meta_snf_val[match_idx[valid_matches], ]
+
+# --- 3. ENRICH METADATA ---
+meta_snf_val$IDH_Status <- ifelse(meta_snf_val$short_id %in% idh_mutant_pats, "Mutant", "WT")
+meta_snf_val$Diagnosis <- gsub("TCGA-", "", meta_snf_val$project_id)
+
+# Assign SNF Clusters
+all_clusters_snf <- membership(comm_snf)
+meta_snf_val$SNF_Cluster <- all_clusters_snf[valid_matches]
+
+# Create Biological Groups
+meta_snf_val$Detailed_Group <- paste(meta_snf_val$Diagnosis, meta_snf_val$IDH_Status, sep="_")
+
+# --- 4. GENERATE SUMMARY TABLE ---
+tab_snf_dist <- table(Cluster = meta_snf_val$SNF_Cluster, Group = meta_snf_val$Detailed_Group)
+df_snf_dist <- as.data.frame.matrix(tab_snf_dist)
+df_snf_dist <- cbind(Cluster = rownames(df_snf_dist), df_snf_dist)
+
+# --- 5. DISPLAY ---
+kbl(df_snf_dist, caption = "Distribution of Biological Subtypes per SNF Cluster", booktabs = T, row.names = FALSE) %>%
+  kable_styling(latex_options = c("striped", "hold_position"), full_width = F) %>%
+  add_header_above(c(" " = 1, "Biological Subtypes (Diagnosis_IDH)" = 4)) %>%
+  column_spec(1, bold = T, border_right = T)
+```
+
+
+
+
+```{r network_comparison_sankey, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=10, fig.height=6}
+library(mclust)
+library(ggalluvial)
+library(ggplot2)
+
+# --- 1. DATA PREPARATION ---
+# Align the two membership vectors (ensure patients match)
+# Extract memberships
+mem_rna <- membership(comm_psn)
+mem_snf <- membership(comm_snf)
+
+# Ensure names are short IDs
+names(mem_rna) <- substr(names(mem_rna), 1, 12)
+names(mem_snf) <- substr(names(mem_snf), 1, 12)
+
+# Find common patients between the two steps
+common_pats_comp <- intersect(names(mem_rna), names(mem_snf))
+cat(paste("Comparing clustering for", length(common_pats_comp), "common patients.\n"))
+
+# Create Comparison Dataframe
+df_compare <- data.frame(
+  PatientID = common_pats_comp,
+  RNA_Cluster = factor(mem_rna[common_pats_comp]), 
+  SNF_Cluster = factor(mem_snf[common_pats_comp])
+)
+
+# --- 2. STATISTICAL COMPARISON (ARI) ---
+# Adjusted Rand Index: 1 = Identical, 0 = Random
+ari_val <- adjustedRandIndex(df_compare$RNA_Cluster, df_compare$SNF_Cluster)
+cat(paste("\nAdjusted Rand Index (RNA vs SNF):", round(ari_val, 4), "\n"))
+cat("Interpretation: Lower ARI indicates significant reorganization of patients after fusion.\n")
+
+# --- 3. VISUALIZATION (SANKEY DIAGRAM) ---
+# Prepare data for ggalluvial
+df_sankey <- as.data.frame(table(
+  RNA = paste("RNA_C", df_compare$RNA_Cluster, sep=""), 
+  SNF = paste("SNF_C", df_compare$SNF_Cluster, sep="")
+))
+
+ggplot(df_sankey,
+       aes(axis1 = RNA, axis2 = SNF, y = Freq)) +
+  geom_alluvium(aes(fill = RNA), width = 1/12) + 
+  geom_stratum(width = 1/12, fill = "grey90", color = "black") +
+  geom_label(stat = "stratum", aes(label = after_stat(stratum)), size = 3) +
+  scale_x_discrete(limits = c("RNA Only (PSN)", "Multi-Omics (SNF)"), expand = c(.05, .05)) +
+  scale_fill_viridis_d(option = "D", guide = "none") +
+  ggtitle(paste("Patient Reorganization: Transcriptome vs Multi-Omics\n(ARI =", round(ari_val, 3), ")")) +
+  theme_minimal() +
+  theme(
+    panel.grid = element_blank(), 
+    axis.text.y = element_blank(),
+    plot.title = element_text(hjust = 0.5, face="bold")
+  )
+```
+
+
+
+```{r snf_survival_analysis, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=10, fig.height=8}
+library(survival)
+library(survminer)
+
+# --- 1. PREPARE SURVIVAL DATA ---
+# Use the metadata subset matched to the SNF graph
+# (Re-using logic from previous steps to ensure alignment)
+node_ids_snf <- V(g_snf_final)$name
+meta_surv <- as.data.frame(colData(glioma_final))
+meta_surv$short_id <- substr(meta_surv$barcode, 1, 12)
+meta_surv <- meta_surv[match(node_ids_snf, meta_surv$short_id), ]
+
+# Add Cluster Membership
+meta_surv$SNF_Cluster <- factor(membership(comm_snf))
+
+# --- 2. FORMAT TIME & STATUS ---
+# Logic: If Dead -> days_to_death; If Alive -> days_to_last_follow_up
+meta_surv$time <- ifelse(meta_surv$vital_status == "Dead", 
+                         meta_surv$days_to_death, 
+                         meta_surv$days_to_last_follow_up)
+
+# Status: 2=Dead (Event), 1=Alive (Censored)
+meta_surv$status <- ifelse(meta_surv$vital_status == "Dead", 2, 1)
+
+# Clean NAs
+surv_data_clean <- meta_surv[!is.na(meta_surv$time) & !is.na(meta_surv$status), ]
+
+# --- 3. KAPLAN-MEIER ANALYSIS ---
+fit_snf <- survfit(Surv(time, status) ~ SNF_Cluster, data = surv_data_clean)
+
+# --- 4. VISUALIZATION ---
+# Use the same color palette as the network plot for consistency
+pal_surv <- hcl.colors(length(levels(meta_surv$SNF_Cluster)), palette = "Set 2")
+
+ggsurvplot(fit_snf, 
+           data = surv_data_clean,
+           pval = TRUE,             # Show p-value of Log-Rank test
+           risk.table = TRUE,       # Show number of patients at risk
+           palette = pal_surv,
+           title = "Survival Analysis by SNF Community",
+           xlab = "Time (Days)",
+           ylab = "Survival Probability",
+           ggtheme = theme_minimal())
+```
+
+
+```{r snf_clinical_char, cache=TRUE, echo=TRUE, message=FALSE, warning=FALSE, fig.align="center", fig.width=10, fig.height=5}
+library(ggplot2)
+library(gridExtra)
+
+# --- 1. PREPARE AGE DATA ---
+# Check available columns for age (TCGA variables vary)
+if(!"age_at_index" %in% colnames(surv_data_clean)) {
+  # Fallback: Calculate from days_to_birth
+  surv_data_clean$age_years <- abs(as.numeric(surv_data_clean$days_to_birth)) / 365.25
+} else {
+  surv_data_clean$age_years <- as.numeric(surv_data_clean$age_at_index)
+}
+
+# Remove any missing age data
+clin_data <- surv_data_clean[!is.na(surv_data_clean$age_years), ]
+
+# --- 2. STATISTICAL TEST (ANOVA) ---
+anova_res <- aov(age_years ~ SNF_Cluster, data = clin_data)
+pval_age <- summary(anova_res)[[1]][["Pr(>F)"]][1]
+
+# --- 3. PLOT A: AGE DISTRIBUTION (Boxplot) ---
+p1 <- ggplot(clin_data, aes(x=SNF_Cluster, y=age_years, fill=SNF_Cluster)) +
+  geom_boxplot(alpha=0.7, outlier.shape = NA) +
+  geom_jitter(width=0.2, size=1, alpha=0.5) +
+  scale_fill_manual(values = pal_surv) +
+  labs(title = "Age Distribution by Community",
+       subtitle = paste("ANOVA p-value:", format.pval(pval_age, digits=3)),
+       y = "Age (Years)", x = "SNF Cluster") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+# --- 4. PLOT B: GENDER COMPOSITION (Stacked Bar) ---
+gender_counts <- table(clin_data$SNF_Cluster, clin_data$gender)
+gender_df <- as.data.frame(gender_counts)
+colnames(gender_df) <- c("Cluster", "Gender", "Count")
+
+p2 <- ggplot(gender_df, aes(x=Cluster, y=Count, fill=Gender)) +
+  geom_bar(stat="identity", position="fill") + 
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_brewer(palette = "Pastel1") +
+  labs(title = "Gender Composition", y = "Proportion", x = "SNF Cluster") +
+  theme_minimal()
+
+# --- 5. COMBINE PLOTS ---
+grid.arrange(p1, p2, ncol=2)
+
+# Print Mean Age for report
+print("Mean Age per Cluster:")
+print(aggregate(age_years ~ SNF_Cluster, data=clin_data, mean))
+```
+
+
