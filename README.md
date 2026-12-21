@@ -82,5 +82,4 @@ By combining bioinformatics, statistical analysis and network science, the study
 
 Beatrice Mazzocchi · Leonardo Rocci · Serena Simonetti
 
-MSc in Data Science  
-Sapienza University of Rome — 2025
+MSc in Data Science Sapienza University of Rome 2025
