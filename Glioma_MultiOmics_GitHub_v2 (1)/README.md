@@ -1,52 +1,86 @@
-# Network-Based Multi-Omics Analysis of Gliomas
+# Multi-Omics Network Analysis of Gliomas
 
-A network science project investigating molecular differences between glioblastoma (GBM) and mixed lower-grade glioma (LGG), using TCGA RNA-seq, somatic mutation and clinical data.
+## Project Overview
 
-**Methods:** DESeq2 · Gene Ontology enrichment · Differential Co-expression Networks · Louvain community detection · Similarity Network Fusion · Kaplan–Meier analysis.
+This project investigates the molecular differences between Glioblastoma (GBM) and Lower-Grade Glioma (LGG) through an integrative analysis of transcriptomic and somatic mutation data from The Cancer Genome Atlas (TCGA).
 
-## Functional Enrichment Analysis
+By combining bioinformatics, statistical analysis and network science, the study explores molecular rewiring, identifies candidate hub genes associated with tumor malignancy, and investigates patient stratification based on molecular and prognostic profiles.
 
-Differential expression analysis identified 715 significant genes. Gene Ontology enrichment highlights extracellular matrix organization in GBM-upregulated genes and synaptic processes in downregulated genes.
+## Methodology
 
-![GO biological process enrichment](figures/go_enrichment.png)
+- RNA-seq data preprocessing and quality control
+- Differential Gene Expression Analysis (DESeq2)
+- Gene Ontology Enrichment Analysis
+- Gene Co-expression and Differential Network Analysis
+- Network Topology and Hub Gene Identification
+- Patient Similarity Networks and Louvain Community Detection
+- Multi-Omics Integration via Similarity Network Fusion (SNF)
+- Kaplan–Meier Survival Analysis
 
-## Gene Co-expression and Network Rewiring
+## Key Results
 
-Condition-specific co-expression networks and a differential co-expression network (DCN) were used to identify candidate hubs and changes in gene connectivity. The pink nodes in the GBM network represent hubs also found in the DCN, as defined in the report.
+- Analysis of 373 patients and 14,852 genes.
+- Identification of 715 differentially expressed genes.
+- Identification of candidate molecular hubs associated with extracellular matrix remodeling and metabolic alterations.
+- Identification of seven multi-omics patient communities with distinct survival profiles.
+
+### Functional Enrichment Analysis
+
+<p align="center">
+  <img src="figures/go_enrichment.png" alt="Gene Ontology biological process enrichment" width="480">
+</p>
+
+### Gene Co-expression and Network Rewiring
 
 | GBM hub network | LGG hub network |
 | :---: | :---: |
-| ![GBM hub network](figures/gbm_hub_network.png) | ![LGG hub network](figures/lgg_hub_network.png) |
+| <img src="figures/gbm_hub_network.png" alt="GBM hub network" width="340"> | <img src="figures/lgg_hub_network.png" alt="LGG hub network" width="340"> |
 
-## Multi-Omics Patient Stratification
+### Multi-Omics Patient Stratification
 
-The RNA-only Patient Similarity Network (PSN) identified three communities. Similarity Network Fusion (SNF), integrating RNA expression with mutation data, identified seven communities.
+<p align="center"><strong>RNA-only Patient Similarity Network</strong></p>
 
-| RNA-only PSN | RNA + mutation SNF |
-| :---: | :---: |
-| ![RNA-only PSN communities](figures/psn_rna.png) | ![Multi-omics SNF communities](figures/snf_multiomics.png) |
+<p align="center">
+  <img src="figures/psn_rna.png" alt="RNA-only PSN communities" width="600">
+</p>
 
-The alluvial plot shows patient rearrangement after integration (adjusted Rand index = 0.494).
+<p align="center"><strong>Similarity Network Fusion (RNA + Mutation)</strong></p>
 
-![Patient community reorganization after network fusion](figures/psn_snf_sankey.png)
+<p align="center">
+  <img src="figures/snf_multiomics.png" alt="Multi-omics SNF communities" width="600">
+</p>
 
-## Mutational and Survival Analysis
+<p align="center"><strong>Patient Community Reorganization</strong></p>
 
-The oncoplot summarizes the ten most frequently altered genes in the report. Kaplan–Meier curves show distinct survival patterns across SNF communities; these exploratory associations do not establish independent prognostic value.
+<p align="center">
+  <img src="figures/psn_snf_sankey.png" alt="Patient community reorganization after network fusion" width="500">
+</p>
 
-![Top-ten mutation oncoplot](figures/oncoplot.png)
+### Mutational and Survival Analysis
 
-![Kaplan–Meier survival by SNF community](figures/kaplan_meier.png)
+<p align="center">
+  <img src="figures/oncoplot.png" alt="Top-ten mutated genes oncoplot" width="600">
+</p>
 
-## Project information
+<p align="center">
+  <img src="figures/kaplan_meier.png" alt="Kaplan–Meier survival by SNF community" width="550">
+</p>
 
-**Authors:** Beatrice Mazzocchi · Leonardo Rocci · Serena Simonetti  
-MSc in Data Science — Sapienza University of Rome, December 2025.
+## Technologies
 
-**Data:** [TCGA — GDC Data Portal](https://portal.gdc.cancer.gov/)
+**Language:** R
 
-**Tools:** R, TCGAbiolinks, DESeq2, clusterProfiler, igraph, SNFtool, maftools, survival.
+**Libraries:** TCGAbiolinks, DESeq2, clusterProfiler, igraph, SNFtool, maftools, survival, ggplot2.
 
----
+## Project Report
 
-*Figure provenance:* the panels above match the report (Figs. 1c, 1e–f, 2a–c, 3a–b). The PSN, SNF, alluvial and survival PNGs are extracted unmodified from the original HTML. The GO, hub network and top-ten oncoplot panels are extracted at native resolution from the report. The HTML contains different [GO enrichment](figures/html_variants/go_enrichment_full.png) and [top-20 oncoplot](figures/html_variants/oncoplot_top20.png) versions, retained separately without harmonizing their results.
+[Read the full scientific report](DEPM-1_proj_group-16_corrected.pdf)
+
+[Explore the computational analysis](DEPM-1_proj_group-16.html)
+
+## Authors
+
+Beatrice Mazzocchi · Leonardo Rocci · Serena Simonetti
+
+MSc in Data Science  
+Sapienza University of Rome — 2025
