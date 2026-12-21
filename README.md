@@ -24,6 +24,48 @@ By combining bioinformatics, statistical analysis and network science, the study
 - Identification of candidate molecular hubs associated with extracellular matrix remodeling and metabolic alterations.
 - Identification of seven multi-omics patient communities with distinct survival profiles.
 
+### Functional Enrichment Analysis
+
+<p align="center">
+  <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/go_enrichment.png" alt="Gene Ontology biological process enrichment" width="480">
+</p>
+
+### Gene Co-expression and Network Rewiring
+
+| GBM hub network | LGG hub network |
+| :---: | :---: |
+| <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/gbm_hub_network.png" alt="GBM hub network" width="340"> | <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/lgg_hub_network.png" alt="LGG hub network" width="340"> |
+
+### Multi-Omics Patient Stratification
+
+<p align="center"><strong>RNA-only Patient Similarity Network</strong></p>
+
+<p align="center">
+  <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/psn_rna.png" alt="RNA-only PSN communities" width="600">
+</p>
+
+<p align="center"><strong>Similarity Network Fusion (RNA + Mutation)</strong></p>
+
+<p align="center">
+  <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/snf_multiomics.png" alt="Multi-omics SNF communities" width="600">
+</p>
+
+<p align="center"><strong>Patient Community Reorganization</strong></p>
+
+<p align="center">
+  <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/psn_snf_sankey.png" alt="Patient community reorganization after network fusion" width="500">
+</p>
+
+### Mutational and Survival Analysis
+
+<p align="center">
+  <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/oncoplot.png" alt="Top-ten mutated genes oncoplot" width="600">
+</p>
+
+<p align="center">
+  <img src="Glioma_MultiOmics_GitHub_v2%20%281%29/figures/kaplan_meier.png" alt="Kaplan–Meier survival by SNF community" width="550">
+</p>
+
 ## Technologies
 
 **Language:** R
@@ -32,9 +74,9 @@ By combining bioinformatics, statistical analysis and network science, the study
 
 ## Project Report
 
-[Read the full scientific report](DEPM-1_proj_group-16_corrected.pdf)
+[Read the full scientific report](Glioma_MultiOmics_GitHub_v2%20%281%29/Glioma-MultiOmics-Network-Analysis%20Report.pdf)
 
-[Explore the computational analysis](DEPM-1_proj_group-16.html)
+[Explore the computational analysis](Glioma_MultiOmics_GitHub_v2%20%281%29/DEPM-1_proj_group-16.html)
 
 ## Authors
 
